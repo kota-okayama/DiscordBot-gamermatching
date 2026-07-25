@@ -41,6 +41,7 @@ from cogs.history_cog   import HistoryCog    # ゲームセッション記録・
 from cogs.recommender_cog import RecommenderCog  # !similar / !recommend
 from cogs.calendar_cog  import CalendarCog   # !calendar
 from cogs.profile_cog   import ProfileCog    # !profile
+from cogs.lfg_cog       import LfgCog        # /lfg
 
 async def main():
     TOKEN = load_token()
@@ -54,6 +55,7 @@ async def main():
     await bot.add_cog(RecommenderCog(bot))
     await bot.add_cog(CalendarCog(bot))
     await bot.add_cog(ProfileCog(bot))
+    await bot.add_cog(LfgCog(bot))
 
     @bot.event
     async def on_ready():
@@ -62,7 +64,7 @@ async def main():
         for g in bot.guilds:
             print(f'  - {g.name}')
         print('\n📡 収集中: VC共同参加 / パーティプレイ / メンション')
-        print('💬 コマンド: !calendar / !similar / !recommend / !mygames / !profile')
+        print('💬 コマンド: !calendar / !similar / !recommend / !mygames / !profile / /lfg')
 
     await bot.start(TOKEN)
 

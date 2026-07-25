@@ -9,6 +9,16 @@ import os
 import pickle
 
 from cogs.ui_constants import ICON_FIELD, LOG_OK
+from cogs.player_match_ui import (
+    FOOTER_DISCOVER,
+    FOOTER_DISCOVER_DUMMY,
+    FOOTER_SIMILAR_DUMMY,
+    HEADING_DISCOVER,
+    PlayerMatchLayout,
+    format_discover_intro,
+    progress_bar,
+    send_player_match_view,
+)
 
 DB_PATH = 'data/game_history.db'
 
@@ -126,17 +136,6 @@ def _build_user_embedding(user_game_vec, all_games):
     return user_emb
 
 
-def _progress_bar(pct: int, length: int = 10) -> str:
-    """Geometric meter bar (▰ filled / ▱ empty).
-
-    Wrapped in inline code so Discord renders it with a monospace font;
-    otherwise ▰/▱ have uneven advance widths in proportional text.
-    """
-    filled = max(0, min(length, int(length * pct / 100)))
-    bar = '▰' * filled + '▱' * (length - filled)
-    return f'{bar}'
-
-
 def _format_games(games: list[str], limit: int = 5) -> str:
     if not games:
         return 'なし'
@@ -250,195 +249,6 @@ def build_similar_entries(
     return entries
 
 
-EXPIRED_MSG = "操作可能時間を過ぎました"
-
-
-class SimilarProfileSelect(discord.ui.Select):
-    """Select menu to open Bot game profile (ProfileCog) as ephemeral.
-
-    Each selection replaces the previous detail message instead of stacking.
-    """
-
-    def __init__(self, options_data: list[tuple[int, str]]):
-        options = [
-            discord.SelectOption(label=name, value=str(uid))
-            for uid, name in options_data
-        ]
-        super().__init__(
-            placeholder="詳細を見る",
-            options=options,
-            min_values=1,
-            max_values=1,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        view = self.view
-        if not isinstance(view, SimilarPlayersLayout) or view.is_finished():
-            await interaction.response.send_message(EXPIRED_MSG, ephemeral=True)
-            return
-
-        user_id = int(self.values[0])
-        display_name = next(
-            (opt.label for opt in self.options if opt.value == self.values[0]),
-            str(user_id),
-        )
-        profile_cog = interaction.client.get_cog('Profile')
-        if profile_cog is None:
-            embed = discord.Embed(
-                title="プロフィールなし",
-                description="プロフィール機能が利用できません。",
-                color=discord.Color.orange())
-            await view.show_detail(interaction, embed, None)
-            return
-
-        embed, file = await profile_cog.build_profile_message(user_id, display_name)
-        if embed is None:
-            embed = discord.Embed(
-                title="プロフィールなし",
-                description="プレイ記録が見つかりませんでした。",
-                color=discord.Color.orange())
-            await view.show_detail(interaction, embed, None)
-            return
-
-        await view.show_detail(interaction, embed, file)
-
-
-class SimilarPlayersLayout(discord.ui.LayoutView):
-    """Components V2 layout shared by !similar / /discover / dummy_*.
-
-    Notes from discord.py Components V2 docs:
-    - LayoutView messages cannot include content/embeds
-    - Mentions inside TextDisplay ping by default; callers must pass
-      AllowedMentions.none() when sending
-    """
-
-    def __init__(
-        self,
-        author_name: str,
-        days: int,
-        entries: list[dict],
-        *,
-        heading: str = "Similar Players",
-        intro: str | None = None,
-        footer: str = "コサイン類似度ベース（numpy実装）",
-        accent_color: discord.Color | None = None,
-        enable_profile_select: bool = True,
-    ):
-        super().__init__(timeout=180)
-        self.message: discord.Message | None = None
-        self.detail_message: discord.Message | None = None
-
-        if intro is None:
-            intro = (
-                f"**{author_name}** さんとの類似度（過去{days}日）\n"
-                f"スコア = プレイタイトル30% ＋ 時間帯20% ＋ ジャンル・好み50%"
-            )
-
-        children: list = [
-            discord.ui.TextDisplay(f"## {heading}\n{intro}"),
-            discord.ui.Separator(
-                visible=True,
-                spacing=discord.SeparatorSpacing.large,
-            ),
-        ]
-
-        select_options: list[tuple[int, str]] = []
-        for i, entry in enumerate(entries):
-            uid = entry['user_id']
-            name = entry['display_name']
-            pct = entry['pct']
-            # Layout D: name + mention
-            #           optional voice badge / invite line
-            #           monospace geometric bar + match%
-            #           score breakdown
-            #           common games
-            lines = [f"**{name}** <@{uid}>"]
-            if entry.get('badge'):
-                # Discord subtext (-#) renders muted gray; keep badge low-emphasis
-                lines.append(f"-# {entry['badge']}")
-            lines.append(f"{_progress_bar(pct)}  **{pct}%**")
-            lines.append(
-                f"タイトル {entry['sg']}% / 時間帯 {entry['sh']}% / ジャンル {entry['sc']}%"
-            )
-            lines.append(f"共通: {entry['common']}")
-            if entry.get('invite') is not None:
-                lines.append(f"誘える: {entry['invite']}")
-            body = '\n'.join(lines)
-            if i > 0:
-                children.append(discord.ui.Separator(
-                    visible=True,
-                    spacing=discord.SeparatorSpacing.large,
-                ))
-            children.append(discord.ui.Section(
-                body,
-                accessory=discord.ui.Thumbnail(entry['avatar_url']),
-            ))
-            select_options.append((uid, name))
-
-        children.append(discord.ui.Separator(
-            visible=True,
-            spacing=discord.SeparatorSpacing.small,
-        ))
-        children.append(discord.ui.TextDisplay(f"-# {footer}"))
-        self.add_item(discord.ui.Container(
-            *children,
-            accent_color=accent_color or discord.Color.blue(),
-        ))
-
-        if enable_profile_select and select_options:
-            row = discord.ui.ActionRow()
-            row.add_item(SimilarProfileSelect(select_options))
-            self.add_item(row)
-
-    async def show_detail(
-        self,
-        interaction: discord.Interaction,
-        embed: discord.Embed,
-        file: discord.File | None,
-    ) -> None:
-        """Send or replace the ephemeral Bot profile detail message."""
-        if self.detail_message is None:
-            if file:
-                await interaction.response.send_message(
-                    embed=embed, file=file, ephemeral=True)
-            else:
-                await interaction.response.send_message(
-                    embed=embed, ephemeral=True)
-            self.detail_message = await interaction.original_response()
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        try:
-            # discord.py Message.edit takes new uploads via attachments=[File, ...]
-            await self.detail_message.edit(
-                embed=embed,
-                attachments=[file] if file else [],
-            )
-        except discord.HTTPException:
-            # Previous detail was deleted or expired; open a new one
-            if file:
-                self.detail_message = await interaction.followup.send(
-                    embed=embed, file=file, ephemeral=True, wait=True)
-            else:
-                self.detail_message = await interaction.followup.send(
-                    embed=embed, ephemeral=True, wait=True)
-
-    def _disable_selects(self) -> None:
-        for item in self.walk_children():
-            if isinstance(item, discord.ui.Select):
-                item.disabled = True
-                item.placeholder = EXPIRED_MSG
-
-    async def on_timeout(self) -> None:
-        self._disable_selects()
-        if self.message is None:
-            return
-        try:
-            await self.message.edit(view=self)
-        except discord.HTTPException:
-            pass
-
-
 class RecommenderCog(commands.Cog, name='Recommender'):
 
     def __init__(self, bot: commands.Bot):
@@ -505,12 +315,8 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 await ctx.send("類似したプレイヤーが見つかりませんでした。")
                 return
 
-            view = SimilarPlayersLayout(
-                ctx.author.display_name, days, entries)
-            view.message = await ctx.send(
-                view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            view = PlayerMatchLayout(ctx.author.display_name, days, entries)
+            await send_player_match_view(ctx.send, view)
 
         except Exception as e:
             print(f"Error in !similar: {e}")
@@ -558,25 +364,21 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                     "（通話実績のない類似プレイヤーがいないか、記録が不足しています）")
                 return
 
-            view = SimilarPlayersLayout(
+            view = PlayerMatchLayout(
                 interaction.user.display_name,
                 days,
                 entries,
-                heading="Discover",
-                intro=(
-                    f"**{interaction.user.display_name}** さんへの新しい通話相手候補"
-                    f"（過去{days}日）\n"
-                    f"スコア = プレイタイトル30% ＋ 時間帯20% ＋ ジャンル・好み50%\n"
-                    f"累計通話{KNOWN_VC_SECONDS // 60}分以上の相手は除外済み"
+                heading=HEADING_DISCOVER,
+                intro=format_discover_intro(
+                    interaction.user.display_name,
+                    days,
+                    KNOWN_VC_SECONDS // 60,
                 ),
-                footer="通話実績なしの相性上位（コサイン類似度）",
+                footer=FOOTER_DISCOVER,
                 accent_color=discord.Color.teal(),
             )
-            view.message = await interaction.followup.send(
-                view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
-                wait=True,
-            )
+            await send_player_match_view(
+                interaction.followup.send, view, wait=True)
 
         except Exception as e:
             print(f"Error in /discover: {e}")
@@ -675,7 +477,7 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 embed.add_field(
                     name=f"{ICON_FIELD}{all_games[j]}",
                     value=(
-                        f"{_progress_bar(pct)} **{pct}%**\n"
+                        f"{progress_bar(pct)} **{pct}%**\n"
                         f"流行度(CF): {int(cf*100)}% / ジャンル(CB): {int(max(0, cb)*100)}%\n"
                         f"プレイ中: {names or 'なし'}"
                     ),
@@ -716,17 +518,14 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 'avatar_url': 'https://cdn.discordapp.com/embed/avatars/2.png',
             },
         ]
-        view = SimilarPlayersLayout(
+        view = PlayerMatchLayout(
             ctx.author.display_name,
             30,
             dummy_entries,
-            footer="コサイン類似度ベース（ダミーデータ）",
+            footer=FOOTER_SIMILAR_DUMMY,
             enable_profile_select=False,
         )
-        await ctx.send(
-            view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await send_player_match_view(ctx.send, view)
 
     @commands.command(name='dummy_discover')
     async def dummy_discover(self, ctx):
@@ -757,24 +556,18 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 'avatar_url': 'https://cdn.discordapp.com/embed/avatars/2.png',
             },
         ]
-        view = SimilarPlayersLayout(
+        view = PlayerMatchLayout(
             ctx.author.display_name,
             30,
             dummy_entries,
-            heading="Discover",
-            intro=(
-                f"**{ctx.author.display_name}** さんへの新しい通話相手候補（過去30日）\n"
-                f"スコア = プレイタイトル30% ＋ 時間帯20% ＋ ジャンル・好み50%\n"
-                f"累計通話{KNOWN_VC_SECONDS // 60}分以上の相手は除外済み"
-            ),
-            footer="通話実績なしの相性上位（ダミーデータ）",
+            heading=HEADING_DISCOVER,
+            intro=format_discover_intro(
+                ctx.author.display_name, 30, KNOWN_VC_SECONDS // 60),
+            footer=FOOTER_DISCOVER_DUMMY,
             accent_color=discord.Color.teal(),
             enable_profile_select=False,
         )
-        await ctx.send(
-            view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await send_player_match_view(ctx.send, view)
 
     @commands.command(name='dummy_recommend')
     async def dummy_recommend(self, ctx):
@@ -790,7 +583,7 @@ class RecommenderCog(commands.Cog, name='Recommender'):
         embed.add_field(
             name=f"{ICON_FIELD}Escape from Tarkov",
             value=(
-                f"{_progress_bar(95)} **95%**\n"
+                f"{progress_bar(95)} **95%**\n"
                 "流行度(CF): 80% / ジャンル(CB): 100%\n"
                 "プレイ中: kurara_ra, test_gamer"
             ),
@@ -798,7 +591,7 @@ class RecommenderCog(commands.Cog, name='Recommender'):
         embed.add_field(
             name=f"{ICON_FIELD}Overwatch 2",
             value=(
-                f"{_progress_bar(78)} **78%**\n"
+                f"{progress_bar(78)} **78%**\n"
                 "流行度(CF): 90% / ジャンル(CB): 66%\n"
                 "プレイ中: pro_player, user123"
             ),
@@ -806,7 +599,7 @@ class RecommenderCog(commands.Cog, name='Recommender'):
         embed.add_field(
             name=f"{ICON_FIELD}League of Legends",
             value=(
-                f"{_progress_bar(52)} **52%**\n"
+                f"{progress_bar(52)} **52%**\n"
                 "流行度(CF): 100% / ジャンル(CB): 4%\n"
                 "プレイ中: kurara_ra"
             ),
