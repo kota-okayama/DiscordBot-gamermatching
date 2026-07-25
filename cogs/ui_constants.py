@@ -17,6 +17,7 @@ NO_MENTIONS = discord.AllowedMentions.none()
 
 # ログ出力用（grepしやすいブラケットタグ）
 LOG_OK = "[OK]"          # 旧: ✅
+LOG_WARN = "[WARN]"      # missing data / degraded mode
 LOG_GAME = "[GAME]"      # 旧: 🎮
 LOG_VC = "[VC]"          # 旧: 🎙️
 LOG_SAVE = "[SAVE]"      # 旧: 💾

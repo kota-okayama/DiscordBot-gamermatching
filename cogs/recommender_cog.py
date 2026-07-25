@@ -2,12 +2,12 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-import json
 import sqlite3
 import numpy as np
 import os
 import pickle
 
+from cogs.steam_game_meta import load_steam_games_json
 from cogs.ui_constants import ICON_FIELD, LOG_OK
 from cogs.player_match_ui import (
     FOOTER_DISCOVER,
@@ -28,26 +28,19 @@ KNOWN_VC_SECONDS = 100 * 60
 # Fallback avatar for dummy_* (Discord default embed avatar)
 _DEFAULT_AVATAR_URL = 'https://cdn.discordapp.com/embed/avatars/0.png'
 
-# Multiplayer title set (optional; host path may be absent inside Docker)
+# Multiplayer title set (needs data/filtered_games_data_final.json in Swarm)
 _MULTIPLAYER_TITLES: set[str] = set()
-for _mp_path in (
-    'data/filtered_games_data_final.json',
-    '/home/okayama/matching-bot/GameEmbeddingData/LOD-multiplay-game/filtered_games_data_final.json',
-):
-    if not os.path.exists(_mp_path):
-        continue
-    try:
-        with open(_mp_path, 'r', encoding='utf-8') as _f:
-            _games = json.load(_f)
-        for _g in _games:
-            cats = _g.get('categories') or []
-            if any('マルチプレイヤー' in c or 'Multi-player' in c or 'Multiplayer' in c
-                   for c in cats):
-                _MULTIPLAYER_TITLES.add(_g['title'])
-        print(f"{LOG_OK} Loaded {len(_MULTIPLAYER_TITLES)} multiplayer titles from {_mp_path}")
-        break
-    except Exception as e:
-        print(f"Failed to load multiplayer titles from {_mp_path}: {e}")
+_steam_games = load_steam_games_json(log_prefix='RecommenderCog')
+if _steam_games:
+    for _g in _steam_games:
+        cats = _g.get('categories') or []
+        if any('マルチプレイヤー' in c or 'Multi-player' in c or 'Multiplayer' in c
+               for c in cats):
+            title = _g.get('title')
+            if title:
+                _MULTIPLAYER_TITLES.add(title)
+    print(f'{LOG_OK} RecommenderCog: {len(_MULTIPLAYER_TITLES)} multiplayer titles indexed')
+del _steam_games
 
 # Embedding load
 GAME_EMBEDDINGS = {}
