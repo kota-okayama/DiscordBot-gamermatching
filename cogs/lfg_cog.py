@@ -1695,6 +1695,7 @@ class LfgCog(commands.Cog, name='LFG'):
         # DM preview: host / remaining seats / join link button (no reason labels).
         dm_body = format_target_dm_content(
             game_name='Counter-Strike 2',
+
             play_disp=play_disp,
             host_label=ctx.author.display_name,
             capacity=capacity,
