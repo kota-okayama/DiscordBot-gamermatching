@@ -10,7 +10,9 @@ import json
 import os
 from typing import Any, Optional
 
-from cogs.ui_constants import LOG_OK, LOG_WARN
+# Keep free of discord dependency so host-side scripts can import this module.
+LOG_OK = '[OK]'
+LOG_WARN = '[WARN]'
 
 STEAM_META_FILENAME = 'filtered_games_data_final.json'
 _HOST_DEV_PATH = (

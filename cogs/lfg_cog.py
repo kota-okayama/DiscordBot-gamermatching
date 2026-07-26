@@ -19,6 +19,7 @@ from cogs.recommender_cog import (
     _cosine_similarity,
     _get_voice_co_seconds,
 )
+from cogs.game_metadata import store_link_markdown
 from cogs.steam_game_meta import load_steam_games_json
 from cogs.ui_constants import ICON_BULLET, ICON_FIELD, LOG_OK, LOG_VC, NO_MENTIONS
 
@@ -445,10 +446,15 @@ def format_target_dm_content(
     cap = max(0, int(capacity))
     lines = [
         f'**{game_name}** のメンバー募集があります',
+    ]
+    store_md = store_link_markdown(game_name)
+    if store_md:
+        lines.append(f'{ICON_BULLET}{store_md}')
+    lines.extend([
         f'{ICON_BULLET}ホスト: {host_label}',
         f'{ICON_BULLET}予定: {play_disp}',
         f'{ICON_BULLET}残り枠: {rem}/{cap}（ホスト除く）',
-    ]
+    ])
     if comment:
         lines.append(f'{ICON_BULLET}コメント: {comment}')
     if jump_url:
@@ -616,9 +622,13 @@ class LfgCog(commands.Cog, name='LFG'):
     ) -> discord.Embed:
         joined = len(participant_ids)
         color = discord.Color.green() if status == 'open' else discord.Color.dark_grey()
+        desc = f'**{game_name}**'
+        store_md = store_link_markdown(game_name)
+        if store_md:
+            desc += f'\n{store_md}'
         embed = discord.Embed(
             title='メンバー募集',
-            description=f'**{game_name}**',
+            description=desc,
             color=color,
         )
         host_label = f'<@{host_id}>'
@@ -1657,7 +1667,7 @@ class LfgCog(commands.Cog, name='LFG'):
         play_disp = _play_at_display(play_at)
         capacity = 3
         embed = self.build_panel_embed(
-            game_name='Valorant',
+            game_name='Counter-Strike 2',
             host_id=str(ctx.author.id),
             capacity=capacity,
             play_at=play_at,
@@ -1684,7 +1694,8 @@ class LfgCog(commands.Cog, name='LFG'):
         )
         # DM preview: host / remaining seats / join link button (no reason labels).
         dm_body = format_target_dm_content(
-            game_name='Valorant',
+            game_name='Counter-Strike 2',
+
             play_disp=play_disp,
             host_label=ctx.author.display_name,
             capacity=capacity,

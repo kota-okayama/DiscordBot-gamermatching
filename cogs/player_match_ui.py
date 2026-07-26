@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import discord
 
+from cogs.game_metadata import linkify_game_names
 from cogs.ui_constants import NO_MENTIONS
 
 # --- View / select copy ---
@@ -75,9 +76,9 @@ def format_player_section_body(entry: dict) -> str:
     lines.append(
         f"タイトル {entry['sg']}% / 時間帯 {entry['sh']}% / ジャンル {entry['sc']}%"
     )
-    lines.append(f"共通: {entry['common']}")
+    lines.append(f"共通: {linkify_game_names(entry['common'])}")
     if entry.get("invite") is not None:
-        lines.append(f"誘える: {entry['invite']}")
+        lines.append(f"誘える: {linkify_game_names(entry['invite'])}")
     return "\n".join(lines)
 
 
