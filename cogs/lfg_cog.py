@@ -19,6 +19,7 @@ from cogs.recommender_cog import (
     _cosine_similarity,
     _get_voice_co_seconds,
 )
+from cogs.game_metadata import store_link_markdown
 from cogs.steam_game_meta import load_steam_games_json
 from cogs.ui_constants import ICON_BULLET, ICON_FIELD, LOG_OK, LOG_VC, NO_MENTIONS
 
@@ -574,9 +575,13 @@ class LfgCog(commands.Cog, name='LFG'):
     ) -> discord.Embed:
         joined = len(participant_ids)
         color = discord.Color.green() if status == 'open' else discord.Color.dark_grey()
+        desc = f'**{game_name}**'
+        store_md = store_link_markdown(game_name)
+        if store_md:
+            desc += f'\n{store_md}'
         embed = discord.Embed(
             title='メンバー募集',
-            description=f'**{game_name}**',
+            description=desc,
             color=color,
         )
         host_label = f'<@{host_id}>'
@@ -916,8 +921,11 @@ class LfgCog(commands.Cog, name='LFG'):
             # Reason/score stay in lfg_notifications + /lfg_preview only (not in DM).
             lines = [
                 f'**{game_name}** のメンバー募集があります',
-                f'{ICON_BULLET}予定: {play_disp}',
             ]
+            store_md = store_link_markdown(game_name)
+            if store_md:
+                lines.append(f'{ICON_BULLET}{store_md}')
+            lines.append(f'{ICON_BULLET}予定: {play_disp}')
             if comment:
                 lines.append(f'{ICON_BULLET}コメント: {comment}')
             lines.append(f'{ICON_BULLET}パネル: {jump}')
@@ -1587,7 +1595,7 @@ class LfgCog(commands.Cog, name='LFG'):
         """[Dummy] LFG panel UI without DB targeting."""
         play_at = _iso(_now() + timedelta(hours=2))
         embed = self.build_panel_embed(
-            game_name='Valorant',
+            game_name='Counter-Strike 2',
             host_id=str(ctx.author.id),
             capacity=3,
             play_at=play_at,

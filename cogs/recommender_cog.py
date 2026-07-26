@@ -497,7 +497,7 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 'user_id': 1,
                 'display_name': 'kurara_ra',
                 'pct': 85, 'sg': 80, 'sh': 92, 'sc': 50,
-                'common': 'Valorant, Apex Legends',
+                'common': 'Counter-Strike 2, Apex Legends',
                 'badge': '通話実績あり（累計2.5時間）',
                 'avatar_url': _DEFAULT_AVATAR_URL,
             },
@@ -505,7 +505,7 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 'user_id': 2,
                 'display_name': 'test_gamer',
                 'pct': 62, 'sg': 70, 'sh': 50, 'sc': 30,
-                'common': 'Minecraft',
+                'common': 'Stardew Valley',
                 'avatar_url': 'https://cdn.discordapp.com/embed/avatars/1.png',
             },
             {
@@ -534,8 +534,8 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 'user_id': 1,
                 'display_name': 'new_friend',
                 'pct': 78, 'sg': 72, 'sh': 85, 'sc': 70,
-                'common': 'Valorant, Apex Legends, Minecraft',
-                'invite': 'Valorant, Apex Legends',
+                'common': 'Counter-Strike 2, Apex Legends, Stardew Valley',
+                'invite': 'Counter-Strike 2, Apex Legends',
                 'avatar_url': _DEFAULT_AVATAR_URL,
             },
             {
@@ -551,7 +551,7 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 'display_name': 'casual_gamer',
                 'pct': 41, 'sg': 50, 'sh': 30, 'sc': 40,
                 'common': 'Stardew Valley, Minecraft',
-                'invite': 'Minecraft',
+                'invite': 'Stardew Valley',
                 'avatar_url': 'https://cdn.discordapp.com/embed/avatars/2.png',
             },
         ]

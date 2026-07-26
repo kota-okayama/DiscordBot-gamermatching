@@ -191,3 +191,25 @@ def store_link_markdown(
     if not appid:
         return None
     return f'[{label}]({steam_store_url(str(appid))})'
+
+
+def linkify_game_names(
+    games_csv: str,
+    *,
+    db_path: str = DB_PATH,
+) -> str:
+    """Link each comma-separated title when Steam appid is known.
+
+    Example: 'Apex Legends, Minecraft' -> '[Apex Legends](url), Minecraft'
+    """
+    if not games_csv:
+        return games_csv
+    text = str(games_csv).strip()
+    if not text or text == 'なし':
+        return text
+    parts = [p.strip() for p in text.split(',') if p.strip()]
+    linked: list[str] = []
+    for name in parts:
+        md = store_link_markdown(name, db_path=db_path, label=name)
+        linked.append(md if md else name)
+    return ', '.join(linked)
