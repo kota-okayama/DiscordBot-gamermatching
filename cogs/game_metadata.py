@@ -129,3 +129,65 @@ def lookup_game_metadata(
     finally:
         if own_conn:
             conn.close()
+
+
+def steam_store_url(steam_appid: str) -> str:
+    """Build a Steam store page URL from an appid."""
+    return f'https://store.steampowered.com/app/{steam_appid}'
+
+
+def format_price(price: Any) -> str:
+    """Human-readable price from game_metadata.price (JSON dict or string)."""
+    if price is None:
+        return '不明'
+    if isinstance(price, dict):
+        final = price.get('final')
+        if final is None or final == '':
+            return '不明'
+        text = str(final).strip()
+        if not text or text == '価格情報なし':
+            return '価格情報なし'
+        return text
+    text = str(price).strip()
+    return text if text else '不明'
+
+
+def format_genres(genres: Any) -> str:
+    """Join genre list for display."""
+    if not genres:
+        return '不明'
+    if isinstance(genres, list):
+        names = [str(g).strip() for g in genres if g]
+        return ', '.join(names) if names else '不明'
+    return str(genres)
+
+
+def truncate_text(text: Optional[str], max_len: int = 500) -> str:
+    """Truncate description for embed fields."""
+    if not text:
+        return '説明なし'
+    text = str(text).strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + '…'
+
+
+def store_link_markdown(
+    game_name: str,
+    meta: Optional[dict[str, Any]] = None,
+    *,
+    db_path: str = DB_PATH,
+    label: str = 'Steamストア',
+) -> Optional[str]:
+    """Return Markdown store link, or None if appid is unknown.
+
+    When meta is omitted, looks up game_metadata by name.
+    """
+    if meta is None:
+        meta = lookup_game_metadata(game_name, db_path=db_path)
+    if not meta:
+        return None
+    appid = meta.get('steam_appid')
+    if not appid:
+        return None
+    return f'[{label}]({steam_store_url(str(appid))})'

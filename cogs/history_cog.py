@@ -5,7 +5,8 @@ import sqlite3
 from datetime import datetime
 import pandas as pd
 
-from cogs.ui_constants import LOG_CLEAN, LOG_GAME, LOG_OK, LOG_SAVE, LOG_STOP
+from cogs.game_metadata import store_link_markdown
+from cogs.ui_constants import ICON_FIELD, LOG_CLEAN, LOG_GAME, LOG_OK, LOG_SAVE, LOG_STOP
 
 DB_PATH = 'data/game_history.db'
 
@@ -180,7 +181,7 @@ class HistoryCog(commands.Cog, name='History'):
 
     @commands.command(name='top')
     async def show_top_games(self, ctx, days: int = 7):
-        """サーバーで人気のゲームを表示"""
+        """サーバーで人気のゲームを表示（ストアリンク付き）"""
         conn = sqlite3.connect(DB_PATH, timeout=10)
         df = pd.read_sql_query('''
             SELECT game_name, COUNT(DISTINCT user_id) as player_count,
@@ -192,12 +193,22 @@ class HistoryCog(commands.Cog, name='History'):
         if df.empty:
             await ctx.send(f"過去{days}日間のプレイ記録はありません。")
             return
-        lines = [f"過去{days}日間の人気ゲーム:\n```"]
+        embed = discord.Embed(
+            title=f"過去{days}日間の人気ゲーム",
+            color=discord.Color.gold(),
+        )
         for _, row in df.iterrows():
-            hours = row['total_duration'] / 3600
-            lines.append(f"{row['game_name']}: {row['player_count']}人 / {hours:.1f}h")
-        lines.append("```")
-        await ctx.send('\n'.join(lines))
+            hours = (row['total_duration'] or 0) / 3600
+            value = f"{row['player_count']}人 / {hours:.1f}h"
+            store_md = store_link_markdown(row['game_name'])
+            if store_md:
+                value += f"\n{store_md}"
+            embed.add_field(
+                name=f"{ICON_FIELD}{row['game_name']}",
+                value=value,
+                inline=False,
+            )
+        await ctx.send(embed=embed)
 
     @commands.command(name='mygames')
     async def show_my_games(self, ctx, days: int = 7):
@@ -236,15 +247,32 @@ class HistoryCog(commands.Cog, name='History'):
 
     @commands.command(name='dummy_top')
     async def dummy_top(self, ctx):
-        """[ダミーデータ] 人気ゲームを表示"""
-        lines = ["過去7日間の人気ゲーム [ダミーデータ]:\n```",
-                 "Valorant: 15人 / 120.5h",
-                 "Apex Legends: 12人 / 95.0h",
-                 "Minecraft: 8人 / 45.2h",
-                 "Genshin Impact: 5人 / 30.0h",
-                 "Escape from Tarkov: 3人 / 25.5h",
-                 "```"]
-        await ctx.send('\n'.join(lines))
+        """[ダミーデータ] 人気ゲームを表示（ストアリンク付き）"""
+        embed = discord.Embed(
+            title="過去7日間の人気ゲーム",
+            description="ダミーデータ",
+            color=discord.Color.gold(),
+        )
+        samples = [
+            ("Counter-Strike 2", "15人 / 120.5h",
+             "https://store.steampowered.com/app/730"),
+            ("Apex Legends", "12人 / 95.0h",
+             "https://store.steampowered.com/app/1172470"),
+            ("Minecraft", "8人 / 45.2h", None),
+            ("Genshin Impact", "5人 / 30.0h", None),
+            ("Stardew Valley", "3人 / 25.5h",
+             "https://store.steampowered.com/app/413150"),
+        ]
+        for name, stats, url in samples:
+            value = stats
+            if url:
+                value += f"\n[Steamストア]({url})"
+            embed.add_field(
+                name=f"{ICON_FIELD}{name}",
+                value=value,
+                inline=False,
+            )
+        await ctx.send(embed=embed)
 
     @commands.command(name='dummy_mygames')
     async def dummy_mygames(self, ctx):

@@ -7,6 +7,7 @@ import numpy as np
 import os
 import pickle
 
+from cogs.game_metadata import store_link_markdown
 from cogs.steam_game_meta import load_steam_games_json
 from cogs.ui_constants import ICON_FIELD, LOG_OK
 from cogs.player_match_ui import (
@@ -467,13 +468,18 @@ class RecommenderCog(commands.Cog, name='Recommender'):
                 if len(players) > 3:
                     names += f' 他{len(players)-3}人'
 
+                store_md = store_link_markdown(all_games[j])
+                value = (
+                    f"{progress_bar(pct)} **{pct}%**\n"
+                    f"流行度(CF): {int(cf*100)}% / ジャンル(CB): {int(max(0, cb)*100)}%\n"
+                    f"プレイ中: {names or 'なし'}"
+                )
+                if store_md:
+                    value += f"\n{store_md}"
+
                 embed.add_field(
                     name=f"{ICON_FIELD}{all_games[j]}",
-                    value=(
-                        f"{progress_bar(pct)} **{pct}%**\n"
-                        f"流行度(CF): {int(cf*100)}% / ジャンル(CB): {int(max(0, cb)*100)}%\n"
-                        f"プレイ中: {names or 'なし'}"
-                    ),
+                    value=value,
                     inline=False)
 
             embed.set_footer(text="ハイブリッド推薦（協調フィルタリング ＋ コンテンツベース）")
@@ -574,19 +580,21 @@ class RecommenderCog(commands.Cog, name='Recommender'):
             color=discord.Color.green())
 
         embed.add_field(
-            name=f"{ICON_FIELD}Escape from Tarkov",
+            name=f"{ICON_FIELD}Counter-Strike 2",
             value=(
                 f"{progress_bar(95)} **95%**\n"
                 "流行度(CF): 80% / ジャンル(CB): 100%\n"
-                "プレイ中: kurara_ra, test_gamer"
+                "プレイ中: kurara_ra, test_gamer\n"
+                "[Steamストア](https://store.steampowered.com/app/730)"
             ),
             inline=False)
         embed.add_field(
-            name=f"{ICON_FIELD}Overwatch 2",
+            name=f"{ICON_FIELD}Apex Legends",
             value=(
                 f"{progress_bar(78)} **78%**\n"
                 "流行度(CF): 90% / ジャンル(CB): 66%\n"
-                "プレイ中: pro_player, user123"
+                "プレイ中: pro_player, user123\n"
+                "[Steamストア](https://store.steampowered.com/app/1172470)"
             ),
             inline=False)
         embed.add_field(
