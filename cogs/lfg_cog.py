@@ -31,6 +31,8 @@ GAME_REF_SECONDS = 10 * 3600  # log1p normalize reference (~10h)
 COMPAT_MIN = 0.4
 W_GAME, W_TIME, W_FRIEND, W_COMPAT = 0.35, 0.25, 0.25, 0.15
 NOTIFY_HARD_CAP = 10
+# Notify near needed (capacity) with a small buffer; was min(10, max(needed*2, 5)).
+NOTIFY_BUFFER = 2
 MIN_NOTIFY_SCORE = 0.65  # played the LFG title (or strong game component)
 MIN_NOTIFY_SCORE_UNPLAYED = 0.575  # never played LFG title (close-friend / compat-only)
 
@@ -414,6 +416,46 @@ class LfgPanelView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         await self.cog.handle_close_button(interaction, self.lfg_id)
+
+
+class LfgDmInviteView(discord.ui.View):
+    """DM CTA: link button to the guild recruitment panel (join there)."""
+
+    def __init__(self, jump_url: str):
+        super().__init__(timeout=None)
+        self.add_item(discord.ui.Button(
+            label='参加する',
+            style=discord.ButtonStyle.link,
+            url=jump_url,
+        ))
+
+
+def format_target_dm_content(
+    *,
+    game_name: str,
+    play_disp: str,
+    host_label: str,
+    capacity: int,
+    remaining: int,
+    comment: Optional[str] = None,
+    jump_url: Optional[str] = None,
+) -> str:
+    """Build LFG target DM body (no reason/score labels)."""
+    rem = max(0, int(remaining))
+    cap = max(0, int(capacity))
+    lines = [
+        f'**{game_name}** のメンバー募集があります',
+        f'{ICON_BULLET}ホスト: {host_label}',
+        f'{ICON_BULLET}予定: {play_disp}',
+        f'{ICON_BULLET}残り枠: {rem}/{cap}（ホスト除く）',
+    ]
+    if comment:
+        lines.append(f'{ICON_BULLET}コメント: {comment}')
+    if jump_url:
+        lines.append(f'{ICON_BULLET}下のボタン、またはパネルへ: {jump_url}')
+    else:
+        lines.append(f'{ICON_BULLET}下のボタンからパネルを開いて参加できます')
+    return '\n'.join(lines)
 
 
 class LfgCog(commands.Cog, name='LFG'):
@@ -873,7 +915,7 @@ class LfgCog(commands.Cog, name='LFG'):
                 exact.append(hit)
         exact.sort(key=lambda x: x['score'], reverse=True)
 
-        notify_cap = min(NOTIFY_HARD_CAP, max(capacity * 2, 5))
+        notify_cap = min(NOTIFY_HARD_CAP, max(capacity + NOTIFY_BUFFER, 3))
         selected = exact[:notify_cap]
         selected_ids = {x['user_id'] for x in selected}
 
@@ -897,6 +939,13 @@ class LfgCog(commands.Cog, name='LFG'):
         conn.close()
         return selected
 
+    async def _resolve_host_label(self, host_id: str) -> str:
+        try:
+            user = self.bot.get_user(int(host_id)) or await self.bot.fetch_user(int(host_id))
+            return user.display_name
+        except Exception:
+            return f'<@{host_id}>'
+
     async def _send_target_dms(
         self,
         lfg_id: int,
@@ -904,28 +953,39 @@ class LfgCog(commands.Cog, name='LFG'):
         play_disp: str,
         targets: list[dict],
         panel_message: discord.Message,
+        *,
+        host_id: str,
+        capacity: int,
+        joined: int = 0,
         comment: Optional[str] = None,
     ):
         conn = self._conn()
         cur = conn.cursor()
         sent = 0
         jump = panel_message.jump_url
+        remaining = max(0, int(capacity) - int(joined))
+        host_label = await self._resolve_host_label(host_id)
+        # Reason/score stay in lfg_notifications + /lfg_preview only (not in DM).
+        body = format_target_dm_content(
+            game_name=game_name,
+            play_disp=play_disp,
+            host_label=host_label,
+            capacity=int(capacity),
+            remaining=remaining,
+            comment=comment,
+            jump_url=jump,
+        )
         for t in targets:
             uid = t['user_id']
             reason = t['reason']
-            # Reason/score stay in lfg_notifications + /lfg_preview only (not in DM).
-            lines = [
-                f'**{game_name}** のメンバー募集があります',
-                f'{ICON_BULLET}予定: {play_disp}',
-            ]
-            if comment:
-                lines.append(f'{ICON_BULLET}コメント: {comment}')
-            lines.append(f'{ICON_BULLET}パネル: {jump}')
-            body = '\n'.join(lines)
             delivery = 'failed'
             try:
                 user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
-                await user.send(body)
+                await user.send(
+                    body,
+                    view=LfgDmInviteView(jump),
+                    allowed_mentions=NO_MENTIONS,
+                )
                 delivery = 'sent'
                 sent += 1
             except discord.Forbidden:
@@ -1025,16 +1085,21 @@ class LfgCog(commands.Cog, name='LFG'):
             return
 
         host_id = row['host_user_id']
+        capacity = int(row['capacity'])
+        joined = self._active_count_standalone(lfg_id)
         member_ids = self._collect_guild_member_ids(guild, host_id, role=role)
         targets = self.select_notify_targets(
             host_id=host_id,
             guild_member_ids=member_ids,
             game_name=row['game_name'],
             play_at=play_dt,
-            capacity=int(row['capacity']),
+            capacity=capacity,
         )
         sent = await self._send_target_dms(
             lfg_id, row['game_name'], play_disp, targets, msg,
+            host_id=host_id,
+            capacity=capacity,
+            joined=joined,
             comment=comment,
         )
         await self._refresh_panel(lfg_id)
@@ -1547,6 +1612,9 @@ class LfgCog(commands.Cog, name='LFG'):
             return
         sent = await self._send_target_dms(
             lfg_id, game, play_disp, targets, msg,
+            host_id=host_id,
+            capacity=int(needed),
+            joined=0,
             comment=comment_stored,
         )
         await interaction.followup.send(
@@ -1584,18 +1652,21 @@ class LfgCog(commands.Cog, name='LFG'):
 
     @commands.command(name='dummy_lfg')
     async def dummy_lfg(self, ctx: commands.Context):
-        """[Dummy] LFG panel UI without DB targeting."""
+        """[Dummy] LFG panel + target DM copy without DB targeting."""
         play_at = _iso(_now() + timedelta(hours=2))
+        play_disp = _play_at_display(play_at)
+        capacity = 3
         embed = self.build_panel_embed(
             game_name='Valorant',
             host_id=str(ctx.author.id),
-            capacity=3,
+            capacity=capacity,
             play_at=play_at,
             participant_ids=[],
             voice_channel_id=None,
             closes_at=None,
             status='open',
             guild=ctx.guild,
+            comment='ランク一緒にやりましょう',
         )
         embed.set_footer(text='ダミー表示（参加ボタンは動作しません）')
         view = discord.ui.View(timeout=60)
@@ -1605,15 +1676,28 @@ class LfgCog(commands.Cog, name='LFG'):
             label='キャンセル', style=discord.ButtonStyle.secondary, disabled=True))
         view.add_item(discord.ui.Button(
             label='募集終了', style=discord.ButtonStyle.danger, disabled=True))
-        await ctx.send(
-            content=(
-                f'{ICON_FIELD}dummy_lfg: パネル見た目確認用\n'
-                f'{ICON_BULLET}通知理由例: {REASON_LABELS["same_game_time"]} / '
-                f'{REASON_LABELS["friend_same_game"]} / '
-                f'{REASON_LABELS["close_friend_new_game"]}'
-            ),
+        panel_msg = await ctx.send(
+            content=f'{ICON_FIELD}dummy_lfg: パネル見た目確認用',
             embed=embed,
             view=view,
+            allowed_mentions=NO_MENTIONS,
+        )
+        # DM preview: host / remaining seats / join link button (no reason labels).
+        dm_body = format_target_dm_content(
+            game_name='Valorant',
+            play_disp=play_disp,
+            host_label=ctx.author.display_name,
+            capacity=capacity,
+            remaining=capacity,
+            comment='ランク一緒にやりましょう',
+            jump_url=panel_msg.jump_url,
+        )
+        await ctx.send(
+            content=(
+                f'{ICON_FIELD}dummy_lfg: ターゲットDM文面確認用'
+                f'（理由ラベルは出しません）\n\n{dm_body}'
+            ),
+            view=LfgDmInviteView(panel_msg.jump_url),
             allowed_mentions=NO_MENTIONS,
         )
 
