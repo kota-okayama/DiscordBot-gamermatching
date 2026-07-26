@@ -142,6 +142,22 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec='seconds')
 
 
+PLAY_AT_FREEFORM_FALLBACK_MINUTES = 30
+PLAY_AT_MAX_LEN = 100
+COMMENT_MAX_LEN = 200
+# Required slash options still need a value in Discord UI; these mean "omit".
+_BLANK_OPTION_TOKENS = frozenset({
+    '-', 'ー', 'なし', '無し', 'なし。', 'n/a', 'na', 'none', 'null', '.',
+})
+
+
+def _is_blank_option(text: Optional[str]) -> bool:
+    raw = (text or '').strip()
+    if not raw:
+        return True
+    return raw.lower() in _BLANK_OPTION_TOKENS
+
+
 def _parse_play_at(text: str, now: Optional[datetime] = None) -> datetime:
     """Parse HH:MM or YYYY-MM-DD HH:MM into a local datetime."""
     now = now or _now()
@@ -162,6 +178,62 @@ def _parse_play_at(text: str, now: Optional[datetime] = None) -> datetime:
     if candidate < now - timedelta(minutes=5):
         candidate += timedelta(days=1)
     return candidate
+
+
+def _resolve_play_at(
+    text: Optional[str], now: Optional[datetime] = None
+) -> tuple[datetime, str]:
+    """Resolve play_at for scoring + storage.
+
+    Blank /「なし」など => now+30min (ISO).
+    Parseable times become ISO (scoring uses that datetime).
+    Free-form text is stored as-is; scoring falls back to now+30min.
+    """
+    now = now or _now()
+    if _is_blank_option(text):
+        dt = now + timedelta(minutes=PLAY_AT_FREEFORM_FALLBACK_MINUTES)
+        return dt, _iso(dt)
+    raw = (text or '').strip()
+    if len(raw) > PLAY_AT_MAX_LEN:
+        raise ValueError(f'予定は{PLAY_AT_MAX_LEN}文字以内で指定してください')
+    try:
+        dt = _parse_play_at(raw, now=now)
+        return dt, _iso(dt)
+    except ValueError:
+        return now + timedelta(minutes=PLAY_AT_FREEFORM_FALLBACK_MINUTES), raw
+
+
+def _score_dt_from_stored(
+    stored: str, now: Optional[datetime] = None
+) -> datetime:
+    """Datetime used for time-band scoring from a stored play_at value."""
+    now = now or _now()
+    try:
+        return datetime.fromisoformat(stored)
+    except ValueError:
+        pass
+    try:
+        return _parse_play_at(stored, now=now)
+    except ValueError:
+        return now + timedelta(minutes=PLAY_AT_FREEFORM_FALLBACK_MINUTES)
+
+
+def _play_at_display(stored: str) -> str:
+    """Human-readable play_at for panel / DM / preview."""
+    try:
+        return datetime.fromisoformat(stored).strftime('%m/%d %H:%M')
+    except ValueError:
+        return stored
+
+
+def _normalize_comment(text: Optional[str]) -> Optional[str]:
+    """Host comment for panel / DM (None if blank /「なし」)."""
+    if _is_blank_option(text):
+        return None
+    raw = (text or '').strip()
+    if len(raw) > COMMENT_MAX_LEN:
+        raise ValueError(f'コメントは{COMMENT_MAX_LEN}文字以内で指定してください')
+    return raw
 
 
 def _game_duration_seconds(cursor, user_id: str, game_name: str, days: int) -> int:
@@ -352,9 +424,11 @@ class LfgCog(commands.Cog, name='LFG'):
         self._commands_synced = False
         self._init_db()
         self._close_ticker.start()
+        self._notify_ticker.start()
 
     def cog_unload(self):
         self._close_ticker.cancel()
+        self._notify_ticker.cancel()
 
     def _conn(self) -> sqlite3.Connection:
         return sqlite3.connect(DB_PATH, timeout=10)
@@ -412,10 +486,16 @@ class LfgCog(commands.Cog, name='LFG'):
             'CREATE INDEX IF NOT EXISTS idx_lfg_sessions_voice '
             'ON lfg_sessions(voice_channel_id, status)'
         )
-        # Optional notify-role filter (added after initial schema)
+        # Optional columns added after initial schema
         cols = [r[1] for r in c.execute('PRAGMA table_info(lfg_sessions)')]
         if 'role_id' not in cols:
             c.execute('ALTER TABLE lfg_sessions ADD COLUMN role_id TEXT')
+        if 'notify_at' not in cols:
+            c.execute('ALTER TABLE lfg_sessions ADD COLUMN notify_at TEXT')
+        if 'dm_sent_at' not in cols:
+            c.execute('ALTER TABLE lfg_sessions ADD COLUMN dm_sent_at TEXT')
+        if 'comment' not in cols:
+            c.execute('ALTER TABLE lfg_sessions ADD COLUMN comment TEXT')
         conn.commit()
         conn.close()
         print(f'{LOG_OK} LfgCog: DB tables ready')
@@ -488,6 +568,9 @@ class LfgCog(commands.Cog, name='LFG'):
         status: str = 'open',
         guild: Optional[discord.Guild] = None,
         role_id: Optional[str] = None,
+        notify_at: Optional[str] = None,
+        dm_sent_at: Optional[str] = None,
+        comment: Optional[str] = None,
     ) -> discord.Embed:
         joined = len(participant_ids)
         color = discord.Color.green() if status == 'open' else discord.Color.dark_grey()
@@ -510,12 +593,17 @@ class LfgCog(commands.Cog, name='LFG'):
             value='\n'.join(lines) if lines else 'なし',
             inline=False,
         )
-        try:
-            play_dt = datetime.fromisoformat(play_at)
-            play_disp = play_dt.strftime('%m/%d %H:%M')
-        except ValueError:
-            play_disp = play_at
-        embed.add_field(name=f'{ICON_FIELD}予定時刻', value=play_disp, inline=True)
+        if comment:
+            embed.add_field(
+                name=f'{ICON_FIELD}コメント',
+                value=comment,
+                inline=False,
+            )
+        embed.add_field(
+            name=f'{ICON_FIELD}予定時刻',
+            value=_play_at_display(play_at),
+            inline=True,
+        )
         if voice_channel_id:
             embed.add_field(
                 name=f'{ICON_FIELD}VC',
@@ -540,6 +628,16 @@ class LfgCog(commands.Cog, name='LFG'):
                 embed.add_field(
                     name=f'{ICON_FIELD}自動終了',
                     value=c_dt.strftime('%m/%d %H:%M'),
+                    inline=True,
+                )
+            except ValueError:
+                pass
+        if notify_at and not dm_sent_at:
+            try:
+                n_dt = datetime.fromisoformat(notify_at)
+                embed.add_field(
+                    name=f'{ICON_FIELD}DM通知予定',
+                    value=n_dt.strftime('%m/%d %H:%M'),
                     inline=True,
                 )
             except ValueError:
@@ -575,10 +673,25 @@ class LfgCog(commands.Cog, name='LFG'):
 
         guild = self.bot.get_guild(int(row['guild_id']))
         role_id = None
+        notify_at = None
+        dm_sent_at = None
+        comment = None
         try:
             role_id = row['role_id']
         except (KeyError, IndexError):
             role_id = None
+        try:
+            notify_at = row['notify_at']
+        except (KeyError, IndexError):
+            notify_at = None
+        try:
+            dm_sent_at = row['dm_sent_at']
+        except (KeyError, IndexError):
+            dm_sent_at = None
+        try:
+            comment = row['comment']
+        except (KeyError, IndexError):
+            comment = None
         embed = self.build_panel_embed(
             game_name=row['game_name'],
             host_id=row['host_user_id'],
@@ -590,6 +703,9 @@ class LfgCog(commands.Cog, name='LFG'):
             status=row['status'],
             guild=guild,
             role_id=role_id,
+            notify_at=notify_at,
+            dm_sent_at=dm_sent_at,
+            comment=comment,
         )
         view = LfgPanelView(self, lfg_id)
         if disable or row['status'] != 'open':
@@ -783,12 +899,12 @@ class LfgCog(commands.Cog, name='LFG'):
 
     async def _send_target_dms(
         self,
-        interaction: discord.Interaction,
         lfg_id: int,
         game_name: str,
-        play_at: datetime,
+        play_disp: str,
         targets: list[dict],
         panel_message: discord.Message,
+        comment: Optional[str] = None,
     ):
         conn = self._conn()
         cur = conn.cursor()
@@ -798,12 +914,14 @@ class LfgCog(commands.Cog, name='LFG'):
             uid = t['user_id']
             reason = t['reason']
             # Reason/score stay in lfg_notifications + /lfg_preview only (not in DM).
-            play_disp = play_at.strftime('%m/%d %H:%M')
-            body = (
-                f'**{game_name}** のメンバー募集があります\n'
-                f'{ICON_BULLET}予定: {play_disp}\n'
-                f'{ICON_BULLET}パネル: {jump}'
-            )
+            lines = [
+                f'**{game_name}** のメンバー募集があります',
+                f'{ICON_BULLET}予定: {play_disp}',
+            ]
+            if comment:
+                lines.append(f'{ICON_BULLET}コメント: {comment}')
+            lines.append(f'{ICON_BULLET}パネル: {jump}')
+            body = '\n'.join(lines)
             delivery = 'failed'
             try:
                 user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
@@ -833,6 +951,97 @@ class LfgCog(commands.Cog, name='LFG'):
         conn.close()
         print(f'{LOG_OK} LfgCog: notified {sent}/{len(targets)} for lfg={lfg_id}')
         return sent
+
+    def _mark_dm_sent(self, lfg_id: int) -> bool:
+        """Claim DM dispatch for a session. Returns False if already claimed/closed."""
+        conn = self._conn()
+        cur = conn.cursor()
+        cur.execute(
+            '''
+            UPDATE lfg_sessions
+            SET dm_sent_at=?
+            WHERE id=? AND status='open' AND dm_sent_at IS NULL
+            ''',
+            (_iso(_now()), lfg_id),
+        )
+        claimed = cur.rowcount > 0
+        conn.commit()
+        conn.close()
+        return claimed
+
+    async def _dispatch_scheduled_dms(self, lfg_id: int):
+        """Send target DMs for a reserved notify_at (same select_notify_targets)."""
+        conn = self._conn()
+        cur = conn.cursor()
+        row = self._get_session(cur, lfg_id)
+        conn.close()
+        if row is None or row['status'] != 'open':
+            return
+        try:
+            if row['dm_sent_at']:
+                return
+        except (KeyError, IndexError):
+            pass
+
+        guild = self.bot.get_guild(int(row['guild_id']))
+        if guild is None:
+            print(f'LfgCog: scheduled DM deferred lfg={lfg_id} (guild missing)')
+            return
+
+        role = None
+        role_id = None
+        try:
+            role_id = row['role_id']
+        except (KeyError, IndexError):
+            role_id = None
+        if role_id:
+            role = guild.get_role(int(role_id))
+
+        play_dt = _score_dt_from_stored(row['play_at'])
+        play_disp = _play_at_display(row['play_at'])
+        try:
+            comment = row['comment']
+        except (KeyError, IndexError):
+            comment = None
+
+        channel = self.bot.get_channel(int(row['channel_id']))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(int(row['channel_id']))
+            except discord.HTTPException as e:
+                print(f'LfgCog: scheduled DM channel fetch failed lfg={lfg_id}: {e}')
+                return
+        if not row['message_id']:
+            print(f'LfgCog: scheduled DM deferred lfg={lfg_id} (no message_id)')
+            return
+        try:
+            msg = await channel.fetch_message(int(row['message_id']))
+        except discord.HTTPException as e:
+            print(f'LfgCog: scheduled DM message fetch failed lfg={lfg_id}: {e}')
+            return
+
+        # Claim after prep so transient fetch failures can retry next tick.
+        if not self._mark_dm_sent(lfg_id):
+            return
+
+        host_id = row['host_user_id']
+        member_ids = self._collect_guild_member_ids(guild, host_id, role=role)
+        targets = self.select_notify_targets(
+            host_id=host_id,
+            guild_member_ids=member_ids,
+            game_name=row['game_name'],
+            play_at=play_dt,
+            capacity=int(row['capacity']),
+        )
+        sent = await self._send_target_dms(
+            lfg_id, row['game_name'], play_disp, targets, msg,
+            comment=comment,
+        )
+        await self._refresh_panel(lfg_id)
+        print(
+            f'{LOG_OK} LfgCog: scheduled DM dispatched lfg={lfg_id} '
+            f'sent={sent}/{len(targets)}'
+        )
 
     # ----- close -----
 
@@ -1000,6 +1209,25 @@ class LfgCog(commands.Cog, name='LFG'):
     async def _before_close_ticker(self):
         await self.bot.wait_until_ready()
 
+    @tasks.loop(minutes=1)
+    async def _notify_ticker(self):
+        now = _iso(_now())
+        conn = self._conn()
+        rows = conn.execute(
+            "SELECT id FROM lfg_sessions "
+            "WHERE status='open' AND dm_sent_at IS NULL "
+            "AND notify_at IS NOT NULL "
+            "AND datetime(notify_at) <= datetime(?)",
+            (now,),
+        ).fetchall()
+        conn.close()
+        for (lfg_id,) in rows:
+            await self._dispatch_scheduled_dms(lfg_id)
+
+    @_notify_ticker.before_loop
+    async def _before_notify_ticker(self):
+        await self.bot.wait_until_ready()
+
     # ----- commands -----
 
     def _collect_guild_member_ids(
@@ -1024,7 +1252,7 @@ class LfgCog(commands.Cog, name='LFG'):
         targets: list[dict],
         *,
         game: str,
-        play_dt: datetime,
+        play_disp: str,
         needed: int,
         role: Optional[discord.Role] = None,
     ) -> discord.Embed:
@@ -1032,7 +1260,7 @@ class LfgCog(commands.Cog, name='LFG'):
         embed = discord.Embed(
             title='LFG 通知プレビュー（DMなし）',
             description=(
-                f'**{game}** / 予定 {play_dt.strftime("%m/%d %H:%M")} / '
+                f'**{game}** / 予定 {play_disp} / '
                 f'必要 {needed}人{role_line}\n'
                 f'候補 {len(targets)}人'
                 f'（プレイ済≥{MIN_NOTIFY_SCORE}／未プレイ≥{MIN_NOTIFY_SCORE_UNPLAYED}／DMなし）'
@@ -1075,7 +1303,7 @@ class LfgCog(commands.Cog, name='LFG'):
     @app_commands.describe(
         game='募集するゲーム名（入力すると候補がサジェストされます）',
         needed='ホストを除いて欲しい人数',
-        play_at='予定時刻 (HH:MM または YYYY-MM-DD HH:MM)',
+        play_at='予定（HH:MM / 日付時刻 / 自由文。「なし」で現在+30分）',
         role='通知対象をこのロール所持者に限定（未指定ならサーバー全体）',
     )
     @app_commands.autocomplete(game=_game_autocomplete)
@@ -1093,10 +1321,11 @@ class LfgCog(commands.Cog, name='LFG'):
             return
         await interaction.response.defer(ephemeral=True)
         try:
-            play_dt = _parse_play_at(play_at)
+            play_dt, play_stored = _resolve_play_at(play_at)
         except ValueError as e:
             await interaction.followup.send(str(e), ephemeral=True)
             return
+        play_disp = _play_at_display(play_stored)
 
         host_id = str(interaction.user.id)
         member_ids = self._collect_guild_member_ids(
@@ -1110,7 +1339,7 @@ class LfgCog(commands.Cog, name='LFG'):
         )
         embed = self._format_targets_preview(
             interaction.guild, targets,
-            game=game, play_dt=play_dt, needed=int(needed), role=role,
+            game=game, play_disp=play_disp, needed=int(needed), role=role,
         )
         print(
             f'{LOG_OK} LfgCog: preview host={host_id} game={game} '
@@ -1126,10 +1355,12 @@ class LfgCog(commands.Cog, name='LFG'):
     @app_commands.describe(
         game='募集するゲーム名（入力すると候補がサジェストされます）',
         needed='ホストを除いて欲しい人数',
-        play_at='予定時刻 (HH:MM または YYYY-MM-DD HH:MM)',
+        play_at='予定（HH:MM / 日付時刻 / 自由文。「なし」で現在+30分）',
+        comment='補足コメント（ランク帯など。「なし」でコメント無し）',
         closes_in_minutes='指定分後に自動終了（未指定なら時刻終了なし）',
         dry_run='True のとき DM 通知だけスキップ（候補は ephemeral で表示）',
         role='通知対象をこのロール所持者に限定（未指定ならサーバー全体）',
+        notify_at='DM送信予約時刻 (HH:MM または YYYY-MM-DD HH:MM)。未指定なら即時送信',
     )
     @app_commands.autocomplete(game=_game_autocomplete)
     async def lfg_create(
@@ -1138,9 +1369,11 @@ class LfgCog(commands.Cog, name='LFG'):
         game: str,
         needed: app_commands.Range[int, 1, 20],
         play_at: str,
+        comment: str,
         closes_in_minutes: Optional[app_commands.Range[int, 5, 1440]] = None,
         dry_run: bool = False,
         role: Optional[discord.Role] = None,
+        notify_at: Optional[str] = None,
     ):
         if interaction.guild is None:
             await interaction.response.send_message(
@@ -1148,10 +1381,21 @@ class LfgCog(commands.Cog, name='LFG'):
             return
         await interaction.response.defer()
         try:
-            play_dt = _parse_play_at(play_at)
+            play_dt, play_stored = _resolve_play_at(play_at)
+            comment_stored = _normalize_comment(comment)
         except ValueError as e:
             await interaction.followup.send(str(e), ephemeral=True)
             return
+        play_disp = _play_at_display(play_stored)
+
+        notify_dt: Optional[datetime] = None
+        if notify_at is not None:
+            try:
+                notify_dt = _parse_play_at(notify_at)
+            except ValueError as e:
+                await interaction.followup.send(
+                    f'notify_at: {e}', ephemeral=True)
+                return
 
         host_id = str(interaction.user.id)
         conn = self._conn()
@@ -1180,6 +1424,10 @@ class LfgCog(commands.Cog, name='LFG'):
         if closes_in_minutes is not None:
             closes_at = _iso(_now() + timedelta(minutes=int(closes_in_minutes)))
 
+        # Future notify_at => reserve; past/now/unspecified => send immediately.
+        schedule_notify = bool(notify_dt and notify_dt > _now())
+        notify_at_iso = _iso(notify_dt) if schedule_notify else None
+
         role_id = str(role.id) if role else None
         created = _iso(_now())
         cur.execute(
@@ -1187,8 +1435,9 @@ class LfgCog(commands.Cog, name='LFG'):
             INSERT INTO lfg_sessions (
                 guild_id, channel_id, message_id, host_user_id, game_name,
                 capacity, status, voice_channel_id, play_at, closes_at,
-                closed_at, close_reason, created_at, role_id
-            ) VALUES (?, ?, NULL, ?, ?, ?, 'open', ?, ?, ?, NULL, NULL, ?, ?)
+                closed_at, close_reason, created_at, role_id,
+                notify_at, dm_sent_at, comment
+            ) VALUES (?, ?, NULL, ?, ?, ?, 'open', ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?)
             ''',
             (
                 str(interaction.guild.id),
@@ -1197,10 +1446,12 @@ class LfgCog(commands.Cog, name='LFG'):
                 game,
                 int(needed),
                 voice_id,
-                _iso(play_dt),
+                play_stored,
                 closes_at,
                 created,
                 role_id,
+                notify_at_iso,
+                comment_stored,
             ),
         )
         lfg_id = cur.lastrowid
@@ -1211,13 +1462,16 @@ class LfgCog(commands.Cog, name='LFG'):
             game_name=game,
             host_id=host_id,
             capacity=int(needed),
-            play_at=_iso(play_dt),
+            play_at=play_stored,
             participant_ids=[],
             voice_channel_id=voice_id,
             closes_at=closes_at,
             status='open',
             guild=interaction.guild,
             role_id=role_id,
+            notify_at=notify_at_iso if schedule_notify else None,
+            dm_sent_at=None,
+            comment=comment_stored,
         )
         view = LfgPanelView(self, lfg_id)
         msg = await interaction.followup.send(
@@ -1245,9 +1499,17 @@ class LfgCog(commands.Cog, name='LFG'):
             capacity=int(needed),
         )
         if dry_run:
+            # Skip both immediate and scheduled DMs.
+            conn = self._conn()
+            conn.execute(
+                'UPDATE lfg_sessions SET dm_sent_at=? WHERE id=?',
+                (_iso(_now()), lfg_id),
+            )
+            conn.commit()
+            conn.close()
             preview = self._format_targets_preview(
                 interaction.guild, targets,
-                game=game, play_dt=play_dt, needed=int(needed), role=role,
+                game=game, play_disp=play_disp, needed=int(needed), role=role,
             )
             print(
                 f'{LOG_OK} LfgCog: dry_run lfg={lfg_id} '
@@ -1261,8 +1523,31 @@ class LfgCog(commands.Cog, name='LFG'):
             )
             return
 
+        if schedule_notify:
+            assert notify_dt is not None
+            print(
+                f'{LOG_OK} LfgCog: scheduled notify lfg={lfg_id} '
+                f'at={_iso(notify_dt)} targets~{len(targets)}'
+            )
+            await interaction.followup.send(
+                f'募集を作成しました（id={lfg_id}）。'
+                f'DM通知を {notify_dt.strftime("%m/%d %H:%M")} に予約しました'
+                f'（現時点の候補 {len(targets)}人'
+                + (f'／ロール: {role.name}' if role else '')
+                + '）。',
+                ephemeral=True,
+            )
+            return
+
+        if not self._mark_dm_sent(lfg_id):
+            await interaction.followup.send(
+                f'募集を作成しました（id={lfg_id}）。DM送信はスキップされました。',
+                ephemeral=True,
+            )
+            return
         sent = await self._send_target_dms(
-            interaction, lfg_id, game, play_dt, targets, msg
+            lfg_id, game, play_disp, targets, msg,
+            comment=comment_stored,
         )
         await interaction.followup.send(
             f'募集を作成しました（id={lfg_id}）。'
