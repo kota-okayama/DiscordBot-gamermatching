@@ -19,8 +19,7 @@ from cogs.recommender_cog import (
     _cosine_similarity,
     _get_voice_co_seconds,
 )
-from cogs.game_metadata import store_link_markdown
-from cogs.steam_game_meta import load_steam_games_json
+from cogs.game_metadata import lookup_game_metadata, store_link_markdown
 from cogs.ui_constants import ICON_BULLET, ICON_FIELD, LOG_OK, LOG_VC, NO_MENTIONS
 
 # --- Tunable thresholds (start strict; relax later if needed) ---
@@ -62,22 +61,6 @@ CASUAL_DISCORD_ALLOWLIST = {
     'core keeper',
 }
 
-# title_lower -> (genres, categories) from Steam metadata JSON
-# Requires data/filtered_games_data_final.json inside the Swarm volume mount.
-_GAME_META: dict[str, tuple[list[str], list[str]]] = {}
-_steam_games = load_steam_games_json(log_prefix='LfgCog')
-if _steam_games:
-    for _g in _steam_games:
-        title = (_g.get('title') or '').strip()
-        if not title:
-            continue
-        _GAME_META[title.lower()] = (
-            list(_g.get('genres') or []),
-            list(_g.get('categories') or []),
-        )
-    print(f'{LOG_OK} LfgCog: indexed meta for {len(_GAME_META)} titles')
-del _steam_games
-
 REASON_LABELS = {
     'close_friend_new_game': '超仲良し（カジュアル／未プレイ招待）',
     'friend_same_game': '仲良し＋同じゲームの実績あり',
@@ -88,17 +71,11 @@ REASON_LABELS = {
 
 
 def _lookup_game_meta(game_name: str) -> Optional[tuple[list[str], list[str]]]:
-    """Resolve Steam genres/categories for a Discord activity name."""
-    key = (game_name or '').strip().lower()
-    if not key:
+    """Resolve Steam genres/categories via shared lookup_game_metadata."""
+    meta = lookup_game_metadata(game_name)
+    if not meta:
         return None
-    if key in _GAME_META:
-        return _GAME_META[key]
-    # Prefer unique substring match (e.g. "Palworld" -> "Palworld / パルワールド")
-    hits = [v for t, v in _GAME_META.items() if key in t or t in key]
-    if len(hits) == 1:
-        return hits[0]
-    return None
+    return (list(meta.get('genres') or []), list(meta.get('categories') or []))
 
 
 def _is_casual_or_party_game(game_name: str) -> bool:

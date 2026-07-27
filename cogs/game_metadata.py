@@ -1,8 +1,11 @@
 """SQLite game_metadata lookup helpers (Steam JSON ingest).
 
-Matching order:
+Matching order (rule-based; no NL):
 1. Exact match on game_name
 2. Normalized match (strip ™®©, collapse whitespace, casefold)
+3. Bilingual split (` / ` left/right, each normalized)
+4. Unique substring match (exactly one hit; else None)
+5. game_name_aliases (alias_normalized -> steam_appid)
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ DB_PATH = 'data/game_history.db'
 
 _TRADEMARK_RE = re.compile(r'[™®©]')
 _WS_RE = re.compile(r'\s+')
+BILINGUAL_SEP = ' / '
 
 CREATE_GAME_METADATA_SQL = '''
 CREATE TABLE IF NOT EXISTS game_metadata (
@@ -29,11 +33,25 @@ CREATE TABLE IF NOT EXISTS game_metadata (
 )
 '''
 
+CREATE_GAME_NAME_ALIASES_SQL = '''
+CREATE TABLE IF NOT EXISTS game_name_aliases (
+    alias_normalized TEXT PRIMARY KEY,
+    steam_appid TEXT NOT NULL,
+    source TEXT,
+    created_at TEXT
+)
+'''
+
 CREATE_INDEXES_SQL = (
     'CREATE INDEX IF NOT EXISTS idx_game_metadata_name '
     'ON game_metadata(game_name)',
     'CREATE INDEX IF NOT EXISTS idx_game_metadata_name_norm '
     'ON game_metadata(game_name_normalized)',
+)
+
+CREATE_ALIAS_INDEXES_SQL = (
+    'CREATE INDEX IF NOT EXISTS idx_game_name_aliases_appid '
+    'ON game_name_aliases(steam_appid)',
 )
 
 
@@ -46,11 +64,27 @@ def normalize_game_name(name: str) -> str:
     return text.casefold()
 
 
+def bilingual_sides(game_name: str) -> list[str]:
+    """Split a bilingual Steam title on ' / '; empty if not bilingual."""
+    if not game_name or BILINGUAL_SEP not in game_name:
+        return []
+    return [p.strip() for p in game_name.split(BILINGUAL_SEP) if p.strip()]
+
+
+def ensure_game_name_aliases_table(conn: sqlite3.Connection) -> None:
+    """Create game_name_aliases and indexes if missing."""
+    conn.execute(CREATE_GAME_NAME_ALIASES_SQL)
+    for sql in CREATE_ALIAS_INDEXES_SQL:
+        conn.execute(sql)
+    conn.commit()
+
+
 def ensure_game_metadata_table(conn: sqlite3.Connection) -> None:
-    """Create game_metadata and indexes if missing."""
+    """Create game_metadata, game_name_aliases, and indexes if missing."""
     conn.execute(CREATE_GAME_METADATA_SQL)
     for sql in CREATE_INDEXES_SQL:
         conn.execute(sql)
+    ensure_game_name_aliases_table(conn)
     conn.commit()
 
 
@@ -87,12 +121,73 @@ def row_to_metadata(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _lookup_by_bilingual_split(
+    cursor: sqlite3.Cursor,
+    normalized: str,
+) -> Optional[sqlite3.Row]:
+    """Match normalized query to either side of ' / ' titles. Unique only."""
+    cursor.execute(
+        "SELECT * FROM game_metadata WHERE game_name LIKE ?",
+        (f'%{BILINGUAL_SEP}%',),
+    )
+    hits: list[sqlite3.Row] = []
+    for row in cursor.fetchall():
+        for side in bilingual_sides(row['game_name'] or ''):
+            if normalize_game_name(side) == normalized:
+                hits.append(row)
+                break
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
+def _lookup_by_unique_substring(
+    cursor: sqlite3.Cursor,
+    normalized: str,
+) -> Optional[sqlite3.Row]:
+    """Substring match on game_name_normalized; require exactly one hit."""
+    cursor.execute(
+        'SELECT * FROM game_metadata WHERE game_name_normalized != \'\''
+    )
+    hits: list[sqlite3.Row] = []
+    for row in cursor.fetchall():
+        rn = row['game_name_normalized'] or ''
+        if normalized in rn or rn in normalized:
+            hits.append(row)
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
+def _lookup_by_alias(
+    cursor: sqlite3.Cursor,
+    normalized: str,
+) -> Optional[sqlite3.Row]:
+    """Resolve via game_name_aliases.alias_normalized -> steam_appid."""
+    cursor.execute(
+        'SELECT steam_appid FROM game_name_aliases '
+        'WHERE alias_normalized = ? LIMIT 1',
+        (normalized,),
+    )
+    alias = cursor.fetchone()
+    if alias is None:
+        return None
+    appid = alias['steam_appid']
+    if not appid:
+        return None
+    cursor.execute(
+        'SELECT * FROM game_metadata WHERE steam_appid = ? LIMIT 1',
+        (str(appid),),
+    )
+    return cursor.fetchone()
+
+
 def lookup_game_metadata(
     game_name: str,
     db_path: str = DB_PATH,
     conn: Optional[sqlite3.Connection] = None,
 ) -> Optional[dict[str, Any]]:
-    """Resolve game metadata by exact then normalized name match."""
+    """Resolve game metadata (exact → normalize → bilingual → unique sub → alias)."""
     if not game_name or not str(game_name).strip():
         return None
 
@@ -123,6 +218,18 @@ def lookup_game_metadata(
             (normalized,),
         )
         row = cursor.fetchone()
+        if row is not None:
+            return row_to_metadata(row)
+
+        row = _lookup_by_bilingual_split(cursor, normalized)
+        if row is not None:
+            return row_to_metadata(row)
+
+        row = _lookup_by_unique_substring(cursor, normalized)
+        if row is not None:
+            return row_to_metadata(row)
+
+        row = _lookup_by_alias(cursor, normalized)
         if row is not None:
             return row_to_metadata(row)
         return None
