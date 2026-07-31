@@ -19,8 +19,22 @@ from cogs.recommender_cog import (
     _cosine_similarity,
     _get_voice_co_seconds,
 )
-from cogs.game_metadata import lookup_game_metadata, store_link_markdown
+from cogs.game_metadata import (
+    lookup_game_metadata,
+    resolve_game_image_url,
+    store_link_markdown,
+)
 from cogs.ui_constants import ICON_BULLET, ICON_FIELD, LOG_OK, LOG_VC, NO_MENTIONS
+
+# Fixed samples for !dummy_lfg (DB-independent appearance check)
+_DUMMY_STEAM_HEADER = (
+    'https://shared.akamai.steamstatic.com/store_item_assets/'
+    'steam/apps/730/header.jpg'
+)
+_DUMMY_DISCORD_ICON = (
+    'https://cdn.discordapp.com/app-icons/'
+    '356875217203560458/f1f15f641188b3b0c6430deb58e6c1c1.png'
+)
 
 # --- Tunable thresholds (start strict; relax later if needed) ---
 DAYS_WINDOW = 30
@@ -441,6 +455,46 @@ def format_target_dm_content(
     return '\n'.join(lines)
 
 
+def _apply_game_image(
+    embed: discord.Embed,
+    game_name: str,
+    image_url: Optional[str] = None,
+) -> None:
+    """Attach game art as embed image (larger than thumbnail). None resolves; '' skips."""
+    if image_url is None:
+        url = resolve_game_image_url(game_name)
+    else:
+        url = (image_url or '').strip() or None
+    if url:
+        embed.set_image(url=url)
+
+
+def build_target_dm_embed(
+    *,
+    game_name: str,
+    play_disp: str,
+    host_label: str,
+    capacity: int,
+    remaining: int,
+    comment: Optional[str] = None,
+    jump_url: Optional[str] = None,
+    image_url: Optional[str] = None,
+) -> discord.Embed:
+    """LFG target DM as embed (same body elements; no reason/score)."""
+    body = format_target_dm_content(
+        game_name=game_name,
+        play_disp=play_disp,
+        host_label=host_label,
+        capacity=capacity,
+        remaining=remaining,
+        comment=comment,
+        jump_url=jump_url,
+    )
+    embed = discord.Embed(description=body, color=discord.Color.green())
+    _apply_game_image(embed, game_name, image_url)
+    return embed
+
+
 class LfgCog(commands.Cog, name='LFG'):
 
     def __init__(self, bot: commands.Bot):
@@ -596,6 +650,7 @@ class LfgCog(commands.Cog, name='LFG'):
         notify_at: Optional[str] = None,
         dm_sent_at: Optional[str] = None,
         comment: Optional[str] = None,
+        image_url: Optional[str] = None,
     ) -> discord.Embed:
         joined = len(participant_ids)
         color = discord.Color.green() if status == 'open' else discord.Color.dark_grey()
@@ -608,6 +663,7 @@ class LfgCog(commands.Cog, name='LFG'):
             description=desc,
             color=color,
         )
+        _apply_game_image(embed, game_name, image_url)
         host_label = f'<@{host_id}>'
         lines = [f'{ICON_BULLET}{host_label}（ホスト）']
         for uid in participant_ids:
@@ -953,7 +1009,7 @@ class LfgCog(commands.Cog, name='LFG'):
         remaining = max(0, int(capacity) - int(joined))
         host_label = await self._resolve_host_label(host_id)
         # Reason/score stay in lfg_notifications + /lfg_preview only (not in DM).
-        body = format_target_dm_content(
+        dm_embed = build_target_dm_embed(
             game_name=game_name,
             play_disp=play_disp,
             host_label=host_label,
@@ -969,7 +1025,7 @@ class LfgCog(commands.Cog, name='LFG'):
             try:
                 user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
                 await user.send(
-                    body,
+                    embed=dm_embed,
                     view=LfgDmInviteView(jump),
                     allowed_mentions=NO_MENTIONS,
                 )
@@ -1639,7 +1695,7 @@ class LfgCog(commands.Cog, name='LFG'):
 
     @commands.command(name='dummy_lfg')
     async def dummy_lfg(self, ctx: commands.Context):
-        """[Dummy] LFG panel + target DM copy without DB targeting."""
+        """[Dummy] LFG panel + target DM (fixed image URLs, no DB targeting)."""
         play_at = _iso(_now() + timedelta(hours=2))
         play_disp = _play_at_display(play_at)
         capacity = 3
@@ -1654,6 +1710,7 @@ class LfgCog(commands.Cog, name='LFG'):
             status='open',
             guild=ctx.guild,
             comment='ランク一緒にやりましょう',
+            image_url=_DUMMY_STEAM_HEADER,
         )
         embed.set_footer(text='ダミー表示（参加ボタンは動作しません）')
         view = discord.ui.View(timeout=60)
@@ -1664,13 +1721,13 @@ class LfgCog(commands.Cog, name='LFG'):
         view.add_item(discord.ui.Button(
             label='募集終了', style=discord.ButtonStyle.danger, disabled=True))
         panel_msg = await ctx.send(
-            content=f'{ICON_FIELD}dummy_lfg: パネル見た目確認用',
+            content=f'{ICON_FIELD}dummy_lfg: パネル見た目確認用（Steam header）',
             embed=embed,
             view=view,
             allowed_mentions=NO_MENTIONS,
         )
-        # DM preview: host / remaining seats / join link button (no reason labels).
-        dm_body = format_target_dm_content(
+        # DM preview: embed + join link button (no reason/score labels).
+        dm_embed = build_target_dm_embed(
             game_name='Counter-Strike 2',
             play_disp=play_disp,
             host_label=ctx.author.display_name,
@@ -1678,13 +1735,34 @@ class LfgCog(commands.Cog, name='LFG'):
             remaining=capacity,
             comment='ランク一緒にやりましょう',
             jump_url=panel_msg.jump_url,
+            image_url=_DUMMY_STEAM_HEADER,
         )
         await ctx.send(
             content=(
-                f'{ICON_FIELD}dummy_lfg: ターゲットDM文面確認用'
-                f'（理由ラベルは出しません）\n\n{dm_body}'
+                f'{ICON_FIELD}dummy_lfg: ターゲットDM確認用'
+                f'（理由ラベルは出しません）'
             ),
+            embed=dm_embed,
             view=LfgDmInviteView(panel_msg.jump_url),
+            allowed_mentions=NO_MENTIONS,
+        )
+        # Discord icon fallback sample (no Steam header).
+        icon_panel = self.build_panel_embed(
+            game_name='Example Non-Steam Title',
+            host_id=str(ctx.author.id),
+            capacity=capacity,
+            play_at=play_at,
+            participant_ids=[],
+            voice_channel_id=None,
+            closes_at=None,
+            status='open',
+            guild=ctx.guild,
+            image_url=_DUMMY_DISCORD_ICON,
+        )
+        icon_panel.set_footer(text='ダミー: Discord icon フォールバック')
+        await ctx.send(
+            content=f'{ICON_FIELD}dummy_lfg: Discord icon フォールバック確認用',
+            embed=icon_panel,
             allowed_mentions=NO_MENTIONS,
         )
 

@@ -300,6 +300,82 @@ def store_link_markdown(
     return f'[{label}]({steam_store_url(str(appid))})'
 
 
+def _discord_activity_icon_url(
+    game_name: str,
+    db_path: str = DB_PATH,
+) -> Optional[str]:
+    """Read icon_url from discord_activity_apps (exact then normalized).
+
+    Display-only. Never derives steam_appid from CDN URLs.
+    Returns None if the table is missing or no icon is stored.
+    """
+    if not game_name or not str(game_name).strip():
+        return None
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='discord_activity_apps'"
+        )
+        if cur.fetchone() is None:
+            return None
+
+        cur.execute(
+            '''
+            SELECT icon_url FROM discord_activity_apps
+            WHERE game_name = ?
+              AND icon_url IS NOT NULL AND icon_url != ''
+            ORDER BY updated_at DESC LIMIT 1
+            ''',
+            (game_name,),
+        )
+        row = cur.fetchone()
+        if row is not None:
+            icon = (row['icon_url'] or '').strip()
+            if icon:
+                return icon
+
+        normalized = normalize_game_name(game_name)
+        if not normalized:
+            return None
+        cur.execute(
+            '''
+            SELECT game_name, icon_url, updated_at FROM discord_activity_apps
+            WHERE icon_url IS NOT NULL AND icon_url != ''
+            '''
+        )
+        hits: list[sqlite3.Row] = []
+        for r in cur.fetchall():
+            if normalize_game_name(r['game_name'] or '') == normalized:
+                hits.append(r)
+        if not hits:
+            return None
+        hits.sort(key=lambda r: r['updated_at'] or '', reverse=True)
+        icon = (hits[0]['icon_url'] or '').strip()
+        return icon or None
+    finally:
+        conn.close()
+
+
+def resolve_game_image_url(
+    game_name: str,
+    db_path: str = DB_PATH,
+) -> Optional[str]:
+    """Resolve display image: Steam header_image, then Discord icon_url.
+
+    Returns None when neither source has an image (caller keeps text-only).
+    Does not derive steam_appid from CDN URLs.
+    """
+    meta = lookup_game_metadata(game_name, db_path=db_path)
+    if meta:
+        header = (meta.get('header_image') or '').strip()
+        if header:
+            return header
+    return _discord_activity_icon_url(game_name, db_path=db_path)
+
+
 def linkify_game_names(
     games_csv: str,
     *,
